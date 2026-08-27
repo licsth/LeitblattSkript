@@ -36,6 +36,7 @@ def load_template():
 
 def read_and_prepare_data(filenames, sort, offset=0):
     rows = []
+    klausurname = ''
     for filename in filenames:
         with open(filename, "r", encoding="iso-8859-1", newline="") as f:
             # Sample lesen für Delimiter-Erkennung
@@ -73,8 +74,19 @@ def read_and_prepare_data(filenames, sort, offset=0):
             "Nummer": int(row.get("Prüfungsnummer", "").strip()) + offset if row.get("Prüfungsnummer", "").strip() else None
         })
 
+    def german_sort_key(s):
+        return s.lower().translate(str.maketrans({
+            "ä": "a",
+            "ö": "o",
+            "ü": "u",
+            "ß": "ss",
+        }))
+
     if sort:
-        prepared.sort(key=lambda x: (x["Name"].lower(), x["Vorname"].lower()))
+        prepared.sort(key=lambda x: (
+            german_sort_key(x["Name"]),
+            german_sort_key(x["Vorname"])
+        ))
 
     if sort or not one_has_number:
         for i, row in enumerate(prepared, start=1+offset):
