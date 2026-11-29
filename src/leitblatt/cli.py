@@ -18,7 +18,9 @@ def parse_args():
     parser.add_argument("csvfiles", help="File path(s) to participant data", nargs="+")
     parser.add_argument("--numTasks", type=int, default=0, help="Number of tasks, >= 3")
     parser.add_argument("--minSheets", type=int, default=0, help="Generate at least this many sheets, even if not necessary based on participant count")
-    parser.add_argument("--sort", action="store_true", help="Sort participants alphabetically across all files")
+    parser.add_argument("--sort", action="store_true", help="Sort participants alphabetically across all files (same as --sortBy name)")
+    parser.add_argument("--sortBy", choices=["name", "matnr"],
+                        help="Sort participants across all files by name or by Matrikelnummer")
     parser.add_argument("--pdf", action="store_true",
                         help="Generate PDF file with all sheets (requires LibreOffice in PATH)")
     return parser.parse_args()
@@ -33,7 +35,7 @@ def load_template():
 # CSV einlesen (wie vorher)
 # ----------------------------
 
-def read_and_prepare_data(filenames, sort):
+def read_and_prepare_data(filenames, sort_by=None):
     rows = []
     for filename in filenames:
         with open(filename, "r", encoding="iso-8859-1", newline="") as f:
@@ -72,10 +74,12 @@ def read_and_prepare_data(filenames, sort):
             "Nummer": row.get("Prüfungsnummer", "").strip() 
         })
 
-    if sort:
+    if sort_by == "name":
         prepared.sort(key=lambda x: (x["Name"].lower(), x["Vorname"].lower()))
+    elif sort_by == "matnr":
+        prepared.sort(key=matnr_sort_key)
 
-    if sort or not one_has_number:
+    if sort_by or not one_has_number:
         for i, row in enumerate(prepared, start=1):
             row["Nummer"] = i
 
@@ -88,6 +92,14 @@ def get_required(row, *names):
         if name in row:
             return (row[name] or "").strip()
     raise KeyError(f"Missing column: expected one of {', '.join(names)}")
+
+
+def matnr_sort_key(student):
+    """Sort numeric Matrikelnummern by value; non-numeric or empty ones go last."""
+    matnr = student["Matrikelnummer"]
+    if matnr.isdigit():
+        return (0, int(matnr), "")
+    return (1, 0, matnr)
 
 
 
@@ -242,7 +254,8 @@ def main():
     base_name = os.path.splitext(os.path.basename(filenames[0]))[0]
     out_dir = os.path.dirname(filenames[0])
 
-    data, klausurname = read_and_prepare_data(filenames, sort=args.sort)
+    sort_by = args.sortBy or ("name" if args.sort else None)
+    data, klausurname = read_and_prepare_data(filenames, sort_by)
     chunks = split_into_chunks(data, args.minSheets)
 
     out_ods_paths = []

@@ -5,4 +5,4 @@
 3. to specify number of tasks, add `--numTasks <number>` option, e.g. `--numTasks 5` to generate sheets with 5 tasks, must be at least 3
 4. to generate a PDF too, add `--pdf` option
 5. to specify minimum number of sheets, add `--minSheets <number>` option, e.g. `--minSheets 3` to always generate at least 3 sheets
-6. to sort participants alphabetically across all files, add `--sort` option; if not set, the order from the input file(s) is preserved
+6. to sort participants alphabetically across all files, add `--sort` option; to sort by Matrikelnummer instead, add `--sortBy matnr` (`--sortBy name` is the same as `--sort`); if neither is set, the order from the input file(s) is preserved
