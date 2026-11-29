@@ -66,9 +66,9 @@ def read_and_prepare_data(filenames, sort):
             one_has_number = True
         
         prepared.append({
-            "Name": row["Name"].strip(),
+            "Name": get_required(row, "Name", "Nachname"),
             "Vorname": full_vorname,
-            "Matrikelnummer": row["Matrikelnummer"].strip(),
+            "Matrikelnummer": get_required(row, "Matrikelnummer", "MatNr"),
             "Nummer": row.get("Prüfungsnummer", "").strip() 
         })
 
@@ -81,6 +81,13 @@ def read_and_prepare_data(filenames, sort):
 
     return prepared, klausurname
 
+
+def get_required(row, *names):
+    """Return the stripped value of the first of `names` present as a column in `row`."""
+    for name in names:
+        if name in row:
+            return (row[name] or "").strip()
+    raise KeyError(f"Missing column: expected one of {', '.join(names)}")
 
 
 
