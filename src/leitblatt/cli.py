@@ -3,6 +3,7 @@ import argparse
 import os
 import math
 import shutil
+from odf import teletype
 from odf.opendocument import load
 from odf.table import Table, TableRow, TableColumn, TableCell
 from odf.text import P
@@ -15,12 +16,14 @@ import subprocess
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("csvfiles", help="File path(s) to participant data", nargs="+")
+    parser.add_argument("csvfiles", help="File path(s) to participant data (.csv, .txt or .ods)", nargs="+")
     parser.add_argument("--numTasks", type=int, default=0, help="Number of tasks, >= 3")
     parser.add_argument("--minSheets", type=int, default=0, help="Generate at least this many sheets, even if not necessary based on participant count")
     parser.add_argument("--sort", action="store_true", help="Sort participants alphabetically across all files (same as --sortBy name)")
     parser.add_argument("--sortBy", choices=["name", "matnr"],
                         help="Sort participants across all files by name or by Matrikelnummer")
+    parser.add_argument("--examName",
+                        help="Exam name for the sheet title (overrides the name from the input file)")
     parser.add_argument("--pdf", action="store_true",
                         help="Generate PDF file with all sheets (requires LibreOffice in PATH)")
     return parser.parse_args()
@@ -32,31 +35,68 @@ def load_template():
     return template_path
 
 # ----------------------------
-# CSV einlesen (wie vorher)
+# Eingabedateien einlesen (CSV/TXT oder ODS)
 # ----------------------------
+
+def read_csv_rows(filename):
+    """Read a ;- or tab-separated file into a list of rows (lists of strings)."""
+    with open(filename, "r", encoding="iso-8859-1", newline="") as f:
+        # Sample lesen für Delimiter-Erkennung
+        sample = f.read(4096)
+        f.seek(0)
+        dialect = csv.Sniffer().sniff(sample, delimiters=";\t")
+        return list(csv.reader(f, dialect))
+
+
+def read_ods_rows(filename):
+    """Read the first sheet of an .ods file into a list of rows (lists of strings)."""
+    sheet = load(filename).spreadsheet.getElementsByType(Table)[0]
+    result = []
+    for row in sheet.getElementsByType(TableRow):
+        values = []
+        pending_empty = 0  # leere Zellen erst einfügen, wenn noch ein Wert folgt
+        for cell in row.childNodes:
+            if cell.qname[1] not in ("table-cell", "covered-table-cell"):
+                continue
+            repeat = int(cell.getAttribute("numbercolumnsrepeated") or 1)
+            text = "\n".join(teletype.extractText(p) for p in cell.getElementsByType(P))
+            if text.strip():
+                values.extend([""] * pending_empty)
+                pending_empty = 0
+                values.extend([text] * repeat)
+            else:
+                pending_empty += repeat
+        if not values:
+            # Leere (oft tausendfach wiederholte) Zeilen nicht aufblähen
+            result.append([])
+            continue
+        result.extend([values] * int(row.getAttribute("numberrowsrepeated") or 1))
+    return result
+
 
 def read_and_prepare_data(filenames, sort_by=None):
     rows = []
+    klausurname = ""
     for filename in filenames:
-        with open(filename, "r", encoding="iso-8859-1", newline="") as f:
-            # Sample lesen für Delimiter-Erkennung
-            sample = f.read(4096)
-            f.seek(0)
-
-            dialect = csv.Sniffer().sniff(sample, delimiters=";\t")
-
-            reader = csv.reader(f, dialect)
-
-            # Erste Zeile = Meta-Zeile
-            meta_row = next(reader)
+        if filename.lower().endswith(".ods"):
+            # ODS: erste Zeile = Header, keine Meta-Zeile (kein Klausurname)
+            table = read_ods_rows(filename)
+            if not table:
+                raise ValueError(f"{filename}: expected a header row")
+            header, *data_rows = table
+        else:
+            # CSV/TXT: erste Zeile = Meta-Zeile, zweite Zeile = Header
+            table = read_csv_rows(filename)
+            if len(table) < 2:
+                raise ValueError(f"{filename}: expected a metadata row and a header row")
+            meta_row, header, *data_rows = table
             klausurname = meta_row[1].strip() if len(meta_row) > 1 else ""
 
-            # Zweite Zeile = Header
-            header = next(reader)
-
-            # Restliche Zeilen mit DictReader lesen
-            dict_reader = csv.DictReader(f, fieldnames=header, dialect=dialect)
-            rows.extend(list(dict_reader))
+        for values in data_rows:
+            if not any(v.strip() for v in values):
+                continue  # Leerzeilen überspringen
+            values = values + [""] * (len(header) - len(values))
+            rows.append(dict(zip(header, values)))
 
     prepared = []
     one_has_number = False
@@ -256,6 +296,8 @@ def main():
 
     sort_by = args.sortBy or ("name" if args.sort else None)
     data, klausurname = read_and_prepare_data(filenames, sort_by)
+    if args.examName is not None:
+        klausurname = args.examName.strip()
     chunks = split_into_chunks(data, args.minSheets)
 
     out_ods_paths = []
