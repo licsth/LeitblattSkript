@@ -19,6 +19,7 @@ def parse_args():
     parser.add_argument("csvfiles", help="File path(s) to participant data (.csv, .txt or .ods)", nargs="+")
     parser.add_argument("--numTasks", type=int, default=0, help="Number of tasks, >= 3")
     parser.add_argument("--minSheets", type=int, default=0, help="Generate at least this many sheets, even if not necessary based on participant count")
+    parser.add_argument("--offset", type=int, default=0, help="Start the numbering of participants at this number. The numbering of sheets will start accordingly.")
     parser.add_argument("--sort", action="store_true", help="Sort participants alphabetically across all files (same as --sortBy name)")
     parser.add_argument("--sortBy", choices=["name", "matnr"],
                         help="Sort participants across all files by name or by Matrikelnummer")
@@ -74,7 +75,7 @@ def read_ods_rows(filename):
     return result
 
 
-def read_and_prepare_data(filenames, sort_by=None):
+def read_and_prepare_data(filenames, sort_by=None, offset=0):
     rows = []
     klausurname = ""
     for filename in filenames:
@@ -111,16 +112,27 @@ def read_and_prepare_data(filenames, sort_by=None):
             "Name": get_required(row, "Name", "Nachname"),
             "Vorname": full_vorname,
             "Matrikelnummer": get_required(row, "Matrikelnummer", "MatNr"),
-            "Nummer": row.get("Prüfungsnummer", "").strip() 
+            "Nummer": int(row.get("Prüfungsnummer", "").strip()) + offset if row.get("Prüfungsnummer", "").strip() else ""
         })
 
+    def german_sort_key(s):
+        return s.lower().translate(str.maketrans({
+            "ä": "a",
+            "ö": "o",
+            "ü": "u",
+            "ß": "ss",
+        }))
+
     if sort_by == "name":
-        prepared.sort(key=lambda x: (x["Name"].lower(), x["Vorname"].lower()))
+        prepared.sort(key=lambda x: (
+            german_sort_key(x["Name"]),
+            german_sort_key(x["Vorname"])
+        ))
     elif sort_by == "matnr":
         prepared.sort(key=matnr_sort_key)
 
     if sort_by or not one_has_number:
-        for i, row in enumerate(prepared, start=1):
+        for i, row in enumerate(prepared, start=1+offset):
             row["Nummer"] = i
 
     return prepared, klausurname
@@ -184,7 +196,7 @@ def write_to_ods(template_path, output_path, students, klausurname, num_tasks, s
     first_row = rows[0]
     first_row_cells = first_row.getElementsByType(TableCell)
 
-    set_cell(first_row_cells[0], f"Ergebnisse der Klausur {klausurname}")
+    set_cell(first_row_cells[0], f"Ergebnisse {klausurname}")
 
     # Sheet-Nummer in letzte Spalte von Zeile 1
     last_cell = first_row_cells[-2]
@@ -295,7 +307,7 @@ def main():
     out_dir = os.path.dirname(filenames[0])
 
     sort_by = args.sortBy or ("name" if args.sort else None)
-    data, klausurname = read_and_prepare_data(filenames, sort_by)
+    data, klausurname = read_and_prepare_data(filenames, sort_by, offset=args.offset)
     if args.examName is not None:
         klausurname = args.examName.strip()
     chunks = split_into_chunks(data, args.minSheets)
@@ -303,7 +315,7 @@ def main():
     out_ods_paths = []
 
     for i, chunk in enumerate(chunks, start=1):
-        out_ods_path = os.path.join(out_dir, f"{base_name}_sheet_{i}.ods")
+        out_ods_path = os.path.join(out_dir, f"{base_name}_sheet_{i + math.ceil(args.offset/20)}.ods")
         out_ods_paths.append(out_ods_path)
         write_to_ods(
             load_template(),
@@ -311,7 +323,7 @@ def main():
             chunk,
             klausurname,
             args.numTasks,
-            i,
+            i+math.ceil(args.offset/20),
         )
         
     combined_out_ods_path = os.path.join(out_dir, f"{base_name}_Leitblätter.ods")
