@@ -25,6 +25,8 @@ def parse_args():
                         help="Sort participants across all files by name or by Matrikelnummer")
     parser.add_argument("--examName",
                         help="Exam name for the sheet title (overrides the name from the input file)")
+    parser.add_argument("--split", choices=["fill", "even"], default="fill",
+                        help="fill: fill sheets with 20 participants each, last sheet gets the rest (default); even: distribute participants evenly across sheets")
     parser.add_argument("--pdf", action="store_true",
                         help="Generate PDF file with all sheets (requires LibreOffice in PATH)")
     return parser.parse_args()
@@ -159,20 +161,26 @@ def matnr_sort_key(student):
 # Aufteilen
 # ----------------------------
 
-def split_into_chunks(data, min_sheets, max_per_sheet=20):
+def split_into_chunks(data, min_sheets, mode="fill", max_per_sheet=20):
     total = len(data)
+    needed = math.ceil(total / max_per_sheet)
+    sheets = max(min_sheets, needed)
 
-    if total <= min_sheets * max_per_sheet:
-        sheets = min_sheets
+    # Mehr Blätter als nötig (--minSheets): immer gleichmäßig verteilen
+    if mode == "even" or sheets > needed:
+        # Gleichmäßig verteilen: Größen unterscheiden sich höchstens um 1
+        base, extra = divmod(total, sheets) if sheets else (0, 0)
+        sizes = [base + (1 if i < extra else 0) for i in range(sheets)]
     else:
-        sheets = math.ceil(total / max_per_sheet)
+        # Auffüllen: alle Blätter voll, das letzte bekommt den Rest
+        sizes = [max(0, min(max_per_sheet, total - i * max_per_sheet)) for i in range(sheets)]
 
-    chunk_size = math.ceil(total / sheets)
-
-    return [
-        data[i * chunk_size:(i + 1) * chunk_size]
-        for i in range(sheets)
-    ]
+    chunks = []
+    start = 0
+    for size in sizes:
+        chunks.append(data[start:start + size])
+        start += size
+    return chunks
 
 
 # ----------------------------
@@ -310,7 +318,7 @@ def main():
     data, klausurname = read_and_prepare_data(filenames, sort_by, offset=args.offset)
     if args.examName is not None:
         klausurname = args.examName.strip()
-    chunks = split_into_chunks(data, args.minSheets)
+    chunks = split_into_chunks(data, args.minSheets, args.split)
 
     out_ods_paths = []
 
