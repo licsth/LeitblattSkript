@@ -38,11 +38,13 @@ def parse_args():
                         help="Exam name for the sheet title (overrides the name from the input file(s))")
     parser.add_argument("--split", choices=["fill", "even"], default="fill",
                         help="fill: fill sheets with 20 participants each, last sheet gets the rest (default); even: distribute participants evenly across sheets")
-    parser.add_argument("--checkboxes", action="store_true",
-                        help="Show the 'Sortiert?' and 'Überprüft?' checkboxes at the top of each sheet")
-    parser.add_argument("--sortRange", action="store_true",
+    parser.add_argument("--checkboxes", action=argparse.BooleanOptionalAction, default=True,
+                        help="Show the 'Sortiert?' and 'Überprüft?' checkboxes at the top of each sheet "
+                             "(on by default, turn off with --no-checkboxes)")
+    parser.add_argument("--sortRange", action=argparse.BooleanOptionalAction, default=True,
                         help="Show the first and last sort key of each sheet in large print to the right of the table "
-                             "(Matrikelnummer with --sortBy matnr, otherwise Nachname)")
+                             "(Matrikelnummer with --sortBy matnr, otherwise Nachname; "
+                             "on by default, turn off with --no-sortRange)")
     parser.add_argument("--pdf", action="store_true",
                         help="Generate PDF file with all sheets (requires LibreOffice in PATH)")
     parser.add_argument("--pdfOnly", action="store_true",
