@@ -22,13 +22,20 @@ def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("csvfiles", help="File path(s) to participant data (.csv, .txt or .ods)", nargs="+")
     parser.add_argument("--numTasks", type=int, default=0, help="Number of tasks, >= 3")
-    parser.add_argument("--minSheets", type=int, default=0, help="Generate at least this many sheets, even if not necessary based on participant count")
+    parser.add_argument("--minSheets", type=int, default=0, help="Generate at least this many sheets, even if not necessary based on participant count "
+                                                                 "(per file with --files separate)")
     parser.add_argument("--offset", type=int, default=0, help="Start the numbering of participants at this number. The numbering of sheets will start accordingly.")
-    parser.add_argument("--sort", action="store_true", help="Sort participants alphabetically across all files (same as --sortBy name)")
+    parser.add_argument("--files", choices=["combine", "separate"], default="combine",
+                        help="combine: participants from all files form one dataset (default); separate: each file is sorted "
+                             "and split into sheets on its own and starts a new sheet, while participant and sheet numbers "
+                             "continue across files")
+    parser.add_argument("--sort", action="store_true", help="Sort participants alphabetically (same as --sortBy name); "
+                                                            "across all files, or within each file with --files separate")
     parser.add_argument("--sortBy", choices=["name", "matnr"],
-                        help="Sort participants across all files by name or by Matrikelnummer")
+                        help="Sort participants by name or by Matrikelnummer; "
+                             "across all files, or within each file with --files separate")
     parser.add_argument("--examName",
-                        help="Exam name for the sheet title (overrides the name from the input file)")
+                        help="Exam name for the sheet title (overrides the name from the input file(s))")
     parser.add_argument("--split", choices=["fill", "even"], default="fill",
                         help="fill: fill sheets with 20 participants each, last sheet gets the rest (default); even: distribute participants evenly across sheets")
     parser.add_argument("--checkboxes", action="store_true",
@@ -91,30 +98,52 @@ def read_ods_rows(filename):
     return result
 
 
-def read_and_prepare_data(filenames, sort_by=None, offset=0):
+def read_file(filename):
+    """Read one participant file into (rows as dicts, exam name).
+
+    The exam name is None for .ods files, which have no metadata row."""
+    klausurname = None
+    if filename.lower().endswith(".ods"):
+        # ODS: erste Zeile = Header, keine Meta-Zeile (kein Klausurname)
+        table = read_ods_rows(filename)
+        if not table:
+            raise ValueError(f"{filename}: expected a header row")
+        header, *data_rows = table
+    else:
+        # CSV/TXT: erste Zeile = Meta-Zeile, zweite Zeile = Header
+        table = read_csv_rows(filename)
+        if len(table) < 2:
+            raise ValueError(f"{filename}: expected a metadata row and a header row")
+        meta_row, header, *data_rows = table
+        klausurname = meta_row[1].strip() if len(meta_row) > 1 else ""
+
     rows = []
-    klausurname = ""
-    for filename in filenames:
-        if filename.lower().endswith(".ods"):
-            # ODS: erste Zeile = Header, keine Meta-Zeile (kein Klausurname)
-            table = read_ods_rows(filename)
-            if not table:
-                raise ValueError(f"{filename}: expected a header row")
-            header, *data_rows = table
-        else:
-            # CSV/TXT: erste Zeile = Meta-Zeile, zweite Zeile = Header
-            table = read_csv_rows(filename)
-            if len(table) < 2:
-                raise ValueError(f"{filename}: expected a metadata row and a header row")
-            meta_row, header, *data_rows = table
-            klausurname = meta_row[1].strip() if len(meta_row) > 1 else ""
+    for values in data_rows:
+        if not any(v.strip() for v in values):
+            continue  # Leerzeilen überspringen
+        values = values + [""] * (len(header) - len(values))
+        rows.append(dict(zip(header, values)))
+    return rows, klausurname
 
-        for values in data_rows:
-            if not any(v.strip() for v in values):
-                continue  # Leerzeilen überspringen
-            values = values + [""] * (len(header) - len(values))
-            rows.append(dict(zip(header, values)))
 
+def read_groups(filenames, combine=True):
+    """Read all files into a list of (rows, exam name) groups, each of which gets its own set of sheets.
+
+    combine=True: one group with the participants of all files (exam name of the last .csv/.txt file);
+    combine=False: one group per file."""
+    per_file = [read_file(filename) for filename in filenames]
+    if not combine:
+        return [(rows, klausurname or "") for rows, klausurname in per_file]
+    all_rows = [row for rows, _ in per_file for row in rows]
+    names = [klausurname for _, klausurname in per_file if klausurname is not None]
+    return [(all_rows, names[-1] if names else "")]
+
+
+def prepare_data(rows, sort_by=None, offset=0, number_offset=0):
+    """Build the participant entries of one group, sort them and number them.
+
+    Generated numbers start at offset + 1; existing Prüfungsnummern (only kept when not sorting)
+    are shifted by number_offset."""
     prepared = []
     one_has_number = False
     for row in rows:
@@ -128,7 +157,7 @@ def read_and_prepare_data(filenames, sort_by=None, offset=0):
             "Name": get_required(row, "Name", "Nachname"),
             "Vorname": full_vorname,
             "Matrikelnummer": get_required(row, "Matrikelnummer", "MatNr"),
-            "Nummer": int(row.get("Prüfungsnummer", "").strip()) + offset if row.get("Prüfungsnummer", "").strip() else ""
+            "Nummer": int(row.get("Prüfungsnummer", "").strip()) + number_offset if row.get("Prüfungsnummer", "").strip() else ""
         })
 
     def german_sort_key(s):
@@ -151,7 +180,7 @@ def read_and_prepare_data(filenames, sort_by=None, offset=0):
         for i, row in enumerate(prepared, start=1+offset):
             row["Nummer"] = i
 
-    return prepared, klausurname
+    return prepared
 
 
 def get_required(row, *names):
@@ -593,30 +622,38 @@ def main():
     out_dir = os.path.dirname(filenames[0])
 
     sort_by = args.sortBy or ("name" if args.sort else None)
-    data, klausurname = read_and_prepare_data(filenames, sort_by, offset=args.offset)
-    if args.examName is not None:
-        klausurname = args.examName.strip()
-    chunks = split_into_chunks(data, args.minSheets, args.split)
-    sort_ranges = [None] * len(chunks)
-    if args.sortRange:
-        sort_ranges = sheet_sort_ranges(chunks, "Matrikelnummer" if sort_by == "matnr" else "Name")
+    groups = read_groups(filenames, combine=args.files == "combine")
 
     out_ods_paths = []
+    # Laufende Zähler über alle Gruppen: Teilnehmer- und Blattnummern zählen durchgehend weiter
+    student_offset = args.offset
+    sheet_number = math.ceil(args.offset / 20)
 
-    for i, (chunk, sort_range) in enumerate(zip(chunks, sort_ranges), start=1):
-        out_ods_path = os.path.join(out_dir, f"{base_name}_sheet_{i + math.ceil(args.offset/20)}.ods")
-        out_ods_paths.append(out_ods_path)
-        write_to_ods(
-            load_template(),
-            out_ods_path,
-            chunk,
-            klausurname,
-            args.numTasks,
-            i+math.ceil(args.offset/20),
-            args.checkboxes,
-            sort_range,
-        )
-        
+    for rows, klausurname in groups:
+        if args.examName is not None:
+            klausurname = args.examName.strip()
+        data = prepare_data(rows, sort_by, offset=student_offset, number_offset=args.offset)
+        chunks = split_into_chunks(data, args.minSheets, args.split)
+        sort_ranges = [None] * len(chunks)
+        if args.sortRange:
+            sort_ranges = sheet_sort_ranges(chunks, "Matrikelnummer" if sort_by == "matnr" else "Name")
+
+        for chunk, sort_range in zip(chunks, sort_ranges):
+            sheet_number += 1
+            out_ods_path = os.path.join(out_dir, f"{base_name}_sheet_{sheet_number}.ods")
+            out_ods_paths.append(out_ods_path)
+            write_to_ods(
+                load_template(),
+                out_ods_path,
+                chunk,
+                klausurname,
+                args.numTasks,
+                sheet_number,
+                args.checkboxes,
+                sort_range,
+            )
+        student_offset += len(data)
+
     combined_out_ods_path = os.path.join(out_dir, f"{base_name}_Leitblätter.ods")
     combine_ods(
         out_ods_paths,
