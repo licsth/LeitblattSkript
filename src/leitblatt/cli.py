@@ -27,6 +27,8 @@ def parse_args():
                         help="Exam name for the sheet title (overrides the name from the input file)")
     parser.add_argument("--split", choices=["fill", "even"], default="fill",
                         help="fill: fill sheets with 20 participants each, last sheet gets the rest (default); even: distribute participants evenly across sheets")
+    parser.add_argument("--checkboxes", action="store_true",
+                        help="Show the 'Sortiert?' and 'Überprüft?' checkboxes at the top of each sheet")
     parser.add_argument("--pdf", action="store_true",
                         help="Generate PDF file with all sheets (requires LibreOffice in PATH)")
     return parser.parse_args()
@@ -187,7 +189,7 @@ def split_into_chunks(data, min_sheets, mode="fill", max_per_sheet=20):
 # ODS beschreiben
 # ----------------------------
 
-def write_to_ods(template_path, output_path, students, klausurname, num_tasks, sheet_number):
+def write_to_ods(template_path, output_path, students, klausurname, num_tasks, sheet_number, checkboxes=False):
     shutil.copy(template_path, output_path)
 
     doc = load(output_path)
@@ -205,6 +207,10 @@ def write_to_ods(template_path, output_path, students, klausurname, num_tasks, s
     first_row_cells = first_row.getElementsByType(TableCell)
 
     set_cell(first_row_cells[0], f"Ergebnisse {klausurname}")
+
+    # Checkboxen ("Sortiert? □", "Überprüft? □") nur behalten, wenn gewünscht
+    if not checkboxes:
+        remove_checkboxes(first_row_cells)
 
     # Sheet-Nummer in letzte Spalte von Zeile 1
     last_cell = first_row_cells[-2]
@@ -244,6 +250,23 @@ def write_to_ods(template_path, output_path, students, klausurname, num_tasks, s
         set_cell(cells[3], student["Matrikelnummer"])
 
     doc.save(output_path)
+
+
+CHECKBOX_CHAR = "□"
+
+
+def remove_checkboxes(cells):
+    """Empty every cell whose text contains a checkbox; keep the cell itself (and its style) so the layout stays the same."""
+    for cell in cells:
+        text = "".join(teletype.extractText(p) for p in cell.getElementsByType(P))
+        if CHECKBOX_CHAR not in text:
+            continue
+        for child in list(cell.childNodes):
+            cell.removeChild(child)
+        # Zelle wieder als leer markieren (office:value-type / calcext:value-type)
+        for key in list(cell.attributes):
+            if key[1] == "value-type":
+                del cell.attributes[key]
 
 
 def set_cell(cell, value):
@@ -332,6 +355,7 @@ def main():
             klausurname,
             args.numTasks,
             i+math.ceil(args.offset/20),
+            args.checkboxes,
         )
         
     combined_out_ods_path = os.path.join(out_dir, f"{base_name}_Leitblätter.ods")
