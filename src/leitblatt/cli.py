@@ -47,6 +47,10 @@ def parse_args():
                         help="Generate PDF file with all sheets (requires LibreOffice in PATH)")
     parser.add_argument("--pdfOnly", action="store_true",
                         help="Only keep the PDF: implies --pdf and deletes the generated .ods file afterwards")
+    parser.add_argument("--fancyxlsx", action="store_true",
+                        help="Also generate an .xlsx file for entering the points: all participants grouped by "
+                             "Stapel-Nr., with sums, grades, a grade table, statistics and a grade chart "
+                             "(requires openpyxl)")
     args = parser.parse_args()
     if args.pdfOnly:
         args.pdf = True
@@ -612,6 +616,257 @@ def combine_ods(ods_files, output_path):
     base_doc.save(output_path)
 
 # ----------------------------
+# XLSX zum Eintragen der Punkte (--fancyxlsx)
+# ----------------------------
+
+XLSX_GRADES = [1.0, 1.3, 1.7, 2.0, 2.3, 2.7, 3.0, 3.3, 3.7, 4.0, 5.0]
+XLSX_PASS_GRADE = 4.0
+XLSX_RED_MARGIN = 2           # Σ höchstens so viele Punkte unter der 4.0-Grenze -> rot
+XLSX_ROW_HEIGHT_PT = 15       # feste Zeilenhöhe, damit die Stapel-Nr. gleichmäßig verteilt werden kann
+XLSX_STAPEL_FONT_PT = 18
+XLSX_STAPEL_LINE_PT = 22      # ungefähre Höhe einer Textzeile in XLSX_STAPEL_FONT_PT
+XLSX_STAPEL_MAX_REPEAT = 3
+XLSX_STAPEL_ROWS_PER_REPEAT = 7
+
+
+def write_fancy_xlsx(output_path, stapel, num_tasks):
+    """Write an .xlsx file for entering the points.
+
+    `stapel` is a list of (Stapel-Nr., participants) in sheet order. Sheet "Ergebnisse" lists all
+    participants (merged Stapel-Nr., Nr., names, Matrikelnummer, one column per task, Σ, Note, Einsicht);
+    sheet "Statistik" holds the grade thresholds to fill in, the number of each grade, statistics and a chart.
+    A grade is "A" while no points are entered, "?" while only some are, and computed once all are."""
+    try:
+        from openpyxl import Workbook
+        from openpyxl.chart import BarChart, Reference
+        from openpyxl.chart.label import DataLabelList
+        from openpyxl.formatting.rule import FormulaRule
+        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+        from openpyxl.utils import get_column_letter as col
+    except ImportError:
+        print("openpyxl not found, could not create the .xlsx file. Install it with: pip install openpyxl")
+        return
+
+    stapel = [(nr, students) for nr, students in stapel if students]
+    if not stapel:
+        print("No participants, no .xlsx file created.")
+        return
+
+    thin, thick = Side(style="thin"), Side(style="medium")
+    box = Border(thin, thin, thin, thin)
+    header_border = Border(thin, thin, thick, thick)
+    bold = Font(bold=True)
+    header_fill = PatternFill("solid", fgColor="D9D9D9")
+    input_fill = PatternFill("solid", fgColor="FFF2CC")
+    center = Alignment(horizontal="center", vertical="center")
+    left = Alignment(horizontal="left", vertical="center")
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Ergebnisse"
+    st = wb.create_sheet("Statistik")
+
+    def header(sheet, row, column, text):
+        cell = sheet.cell(row, column, text)
+        cell.font, cell.fill, cell.alignment, cell.border = bold, header_fill, center, header_border
+
+    def styled(cell, alignment=center, font=None, number_format=None, fill=None, border=box):
+        cell.alignment, cell.border = alignment, border
+        if font:
+            cell.font = font
+        if number_format:
+            cell.number_format = number_format
+        if fill:
+            cell.fill = fill
+        return cell
+
+    # Spalten "Ergebnisse"
+    c_stapel, c_nr, c_name, c_vorname, c_matnr, c_task1 = 1, 2, 3, 4, 5, 6
+    c_sum = c_task1 + num_tasks
+    c_note = c_sum + 1
+    c_einsicht = c_note + 1
+    first_row = 2
+    last_row = first_row + sum(len(students) for _, students in stapel) - 1
+    avg_row = last_row + 1
+
+    # Notentabelle "Statistik": Note | Punkte | Anzahl, darunter A, ?, Gesamt
+    g_note, g_pts, g_cnt, g_pct = 1, 2, 3, 4
+    g_first = 2
+    g_last_grade = g_first + len(XLSX_GRADES) - 1
+    g_a, g_q, g_total = g_last_grade + 1, g_last_grade + 2, g_last_grade + 3
+    g_pass = g_first + XLSX_GRADES.index(XLSX_PASS_GRADE)
+
+    def absolute(sheet, column, row1, row2=None):
+        ref = f"'{sheet.title}'!${col(column)}${row1}"
+        return ref if row2 is None else f"{ref}:${col(column)}${row2}"
+
+    grade_range = absolute(st, g_note, g_first, g_last_grade)
+    points_range = absolute(st, g_pts, g_first, g_last_grade)
+    pass_points = absolute(st, g_pts, g_pass)
+    note_col = absolute(ws, c_note, first_row, last_row)
+    sum_col = absolute(ws, c_sum, first_row, last_row)
+
+    # ---- Ergebnisse ----
+    for column, text in enumerate(["Stapel-Nr.", "Nr.", "Nachname", "Vorname", "Matrikel-Nr."]
+                                  + [f"{i}." for i in range(1, num_tasks + 1)]
+                                  + ["Σ", "Note", "Einsicht"], start=1):
+        header(ws, 1, column, text)
+
+    row = first_row
+    single_rows = []
+    for stapel_nr, students in stapel:
+        top = row
+        for student in students:
+            nummer = student["Nummer"]
+            styled(ws.cell(row, c_nr, None if nummer == "" else nummer))
+            styled(ws.cell(row, c_name, student["Name"]), left)
+            styled(ws.cell(row, c_vorname, student["Vorname"]), left)
+            styled(ws.cell(row, c_matnr, student["Matrikelnummer"]), left)
+            for column in range(c_task1, c_sum):
+                styled(ws.cell(row, column), fill=input_fill)
+            tasks = f"{col(c_task1)}{row}:{col(c_sum - 1)}{row}"
+            styled(ws.cell(row, c_sum, f'=IF(COUNT({tasks})=0,"",SUM({tasks}))'), font=bold)
+            # A: keine Punkte; ?: noch nicht alle Punkte; leer: Notengrenzen noch nicht vollständig
+            styled(ws.cell(row, c_note,
+                           f'=IF(COUNT({tasks})=0,"A",IF(COUNT({tasks})<{num_tasks},"?",'
+                           f'IF(COUNT({points_range})<{len(XLSX_GRADES)},"",'
+                           f'INDEX({grade_range},COUNTIF({points_range},">"&{col(c_sum)}{row})+1))))'),
+                   font=bold, number_format="0.0")
+            styled(ws.cell(row, c_einsicht))
+            row += 1
+        size = row - top
+        if size == 1:
+            single_rows.append(top)
+
+        # Stapel-Nr. in einer verbundenen Zelle, bis zu 3-mal in gleichen Abständen;
+        # eine Zeile der großen Schrift ist höher als eine Tabellenzeile -> weniger Textzeilen als Tabellenzeilen
+        repeat = min(XLSX_STAPEL_MAX_REPEAT, math.ceil(size / XLSX_STAPEL_ROWS_PER_REPEAT))
+        num_lines = max(repeat, int(size * XLSX_ROW_HEIGHT_PT / XLSX_STAPEL_LINE_PT))
+        lines = [""] * num_lines
+        for i in range(repeat):
+            lines[int((i + 0.5) * num_lines / repeat)] = str(stapel_nr)
+        styled(ws.cell(top, c_stapel, "\n".join(lines)),
+               Alignment(horizontal="center", vertical="center", wrap_text=True),
+               font=Font(bold=True, size=XLSX_STAPEL_FONT_PT))
+        ws.merge_cells(start_row=top, start_column=c_stapel, end_row=row - 1, end_column=c_stapel)
+
+        # dicke Linie zwischen den Stapeln
+        for r in range(top, row):
+            for column in range(c_stapel, c_einsicht + 1):
+                b = ws.cell(r, column).border
+                ws.cell(r, column).border = Border(b.left, b.right, thick if r == top else b.top,
+                                                   thick if r == row - 1 else b.bottom)
+
+    # Durchschnittszeile: je Aufgabe über alle eingetragenen Punkte, Σ und Note über fertig bewertete
+    styled(ws.cell(avg_row, c_name, "Durchschnitt"), left, bold)
+    for column in range(c_task1, c_sum):
+        values = f"{col(column)}{first_row}:{col(column)}{last_row}"
+        ws.cell(avg_row, column, f'=IF(COUNT({values})=0,"",AVERAGE({values}))')
+    ws.cell(avg_row, c_sum, f'=IF(COUNT({note_col})=0,"",AVERAGEIF({note_col},"<=5",{sum_col}))')
+    ws.cell(avg_row, c_note, f'=IF(COUNT({note_col})=0,"",AVERAGE({note_col}))')
+    for column in range(c_stapel, c_einsicht + 1):
+        cell = ws.cell(avg_row, column)
+        cell.border, cell.fill = header_border, header_fill
+        if c_task1 <= column <= c_note:
+            styled(cell, font=bold, number_format="0.00", border=header_border)
+
+    # Σ rot, wenn alle Punkte eingetragen sind und höchstens XLSX_RED_MARGIN Punkte zum Bestehen fehlen
+    first_sum, first_note = f"{col(c_sum)}{first_row}", f"{col(c_note)}{first_row}"
+    ws.conditional_formatting.add(
+        f"{col(c_sum)}{first_row}:{col(c_sum)}{last_row}",
+        FormulaRule(formula=[f"AND(ISNUMBER({first_note}),{first_sum}<{pass_points},"
+                             f"{first_sum}>={pass_points}-{XLSX_RED_MARGIN})"],
+                    fill=PatternFill("solid", fgColor="FF9999", bgColor="FF9999"),
+                    font=Font(color="9C0006", bold=True)))
+
+    widths = {c_stapel: 10, c_nr: 5, c_name: 18, c_vorname: 16, c_matnr: 13,
+              c_sum: 7, c_note: 7, c_einsicht: 10}
+    widths.update({column: 6 for column in range(c_task1, c_sum)})
+    for column, width in widths.items():
+        ws.column_dimensions[col(column)].width = width
+    for r in range(1, avg_row + 1):
+        ws.row_dimensions[r].height = XLSX_ROW_HEIGHT_PT
+    for r in single_rows:  # Stapel mit einer Person: Zeile hoch genug für die große Stapel-Nr.
+        ws.row_dimensions[r].height = XLSX_STAPEL_LINE_PT + 2
+    ws.freeze_panes = "A2"
+
+    # ---- Statistik: Notentabelle ----
+    for column, text in ((g_note, "Note"), (g_pts, "Punkte"), (g_cnt, "Anzahl")):
+        header(st, 1, column, text)
+    for r, grade in zip(range(g_first, g_total), XLSX_GRADES + ["A", "?"]):
+        styled(st.cell(r, g_note, grade), font=bold, number_format="0.0")
+        if r < g_last_grade:
+            styled(st.cell(r, g_pts), fill=input_fill)  # Mindestpunktzahl, von Hand einzutragen
+        else:
+            styled(st.cell(r, g_pts, 0 if r == g_last_grade else None))
+        # exakter Vergleich statt COUNTIF: "?" wäre dort ein Platzhalter und zählte auch "A"
+        styled(st.cell(r, g_cnt, f"=SUMPRODUCT(--({note_col}={col(g_note)}{r}))"))
+    styled(st.cell(g_total, g_note, "Gesamt"), left, bold)
+    styled(st.cell(g_total, g_pts))
+    # Anzahl der Teilnehmer direkt (nicht als Summe der Notenzeilen: ohne vollständige Notengrenzen
+    # haben fertig bewertete Teilnehmer noch keine Note)
+    styled(st.cell(g_total, g_cnt, f"=ROWS({note_col})"), font=bold)
+    for column in (g_note, g_pts, g_cnt):
+        st.cell(g_total, column).border = Border(thin, thin, thick, thin)
+
+    # ---- Statistik: Anzahl und Anteil ----
+    s = g_total + 2
+    for column, text in ((g_note, ""), (g_pts, ""), (g_cnt, "Anzahl"), (g_pct, "Anteil")):
+        header(st, s, column, text)
+    st.merge_cells(start_row=s, start_column=g_note, end_row=s, end_column=g_pts)
+    count = lambda r: f"${col(g_cnt)}${r}"
+    r_all, r_present, r_graded, r_avg = s + 1, s + 2, s + 4, s + 7
+    stats = [  # (Bezeichnung, Anzahl, Anteil bezogen auf die Anzahl in Zeile ...)
+        ("Angemeldet", f"={count(g_total)}", r_all),
+        ("Anwesend", f"={count(g_total)}-{count(g_a)}", r_all),
+        ("Abwesend", f"={count(g_a)}", r_all),
+        ("Bewertet", f"=COUNT({note_col})", r_present),
+        ("Bestanden", f'=COUNTIF({note_col},"<={XLSX_PASS_GRADE}")', r_graded),
+        ("Nicht bestanden", f'=COUNTIF({note_col},">{XLSX_PASS_GRADE}")', r_graded),
+    ]
+    for r, (label, formula, reference) in zip(range(s + 1, r_avg), stats):
+        styled(st.cell(r, g_note, label), left, bold)
+        styled(st.cell(r, g_pts))
+        styled(st.cell(r, g_cnt, formula), font=bold)
+        styled(st.cell(r, g_pct, f'=IF({count(reference)}=0,"",{count(r)}/{count(reference)})'),
+               font=bold, number_format="0.0%")
+    styled(st.cell(r_avg, g_note, "Ø Note"), left, bold)
+    styled(st.cell(r_avg, g_pts))
+    styled(st.cell(r_avg, g_cnt, f'=IF(COUNT({note_col})=0,"",AVERAGE({note_col}))'),
+           font=bold, number_format="0.00")
+    styled(st.cell(r_avg, g_pct))
+    for r in range(s + 1, r_avg + 1):
+        st.merge_cells(start_row=r, start_column=g_note, end_row=r, end_column=g_pts)
+    st.merge_cells(start_row=r_avg, start_column=g_cnt, end_row=r_avg, end_column=g_pct)
+    for column in (g_note, g_pts, g_cnt, g_pct):
+        st.column_dimensions[col(column)].width = 9
+
+    # ---- Statistik: Notenverteilung (1.0 bis 5.0) ----
+    chart = BarChart()
+    chart.type = "col"
+    chart.title = "Notenverteilung"
+    chart.legend = None
+    chart.x_axis.title = "Note"
+    chart.y_axis.title = "Anzahl"
+    chart.y_axis.majorGridlines = None
+    chart.x_axis.number_format = "0.0"
+    chart.x_axis.delete = False  # neuere openpyxl-Versionen blenden die Achsen sonst aus
+    chart.y_axis.delete = False
+    chart.add_data(Reference(st, min_col=g_cnt, min_row=g_first, max_row=g_last_grade), titles_from_data=False)
+    chart.set_categories(Reference(st, min_col=g_note, min_row=g_first, max_row=g_last_grade))
+    series = chart.series[0]
+    series.graphicalProperties.solidFill = "4472C4"
+    series.dLbls = DataLabelList()
+    series.dLbls.showVal = True
+    for flag in ("showSerName", "showCatName", "showLegendKey", "showPercent"):
+        setattr(series.dLbls, flag, False)
+    chart.gapWidth = 40
+    chart.width, chart.height = 16, 8  # cm
+    st.add_chart(chart, f"{col(g_pct + 2)}1")
+
+    wb.save(output_path)
+
+# ----------------------------
 # Main
 # ----------------------------
 
@@ -627,6 +882,7 @@ def main():
     groups = read_groups(filenames, combine=args.files == "combine")
 
     out_ods_paths = []
+    xlsx_stapel = []  # (Stapel-Nr., Teilnehmer) für --fancyxlsx
     # Laufende Zähler über alle Gruppen: Teilnehmer- und Blattnummern zählen durchgehend weiter
     student_offset = args.offset
     sheet_number = math.ceil(args.offset / 20)
@@ -642,6 +898,7 @@ def main():
             sheet_number += 1
             out_ods_path = os.path.join(out_dir, f"{base_name}_sheet_{sheet_number}.ods")
             out_ods_paths.append(out_ods_path)
+            xlsx_stapel.append((sheet_number, chunk))
             write_to_ods(
                 load_template(),
                 out_ods_path,
@@ -677,6 +934,10 @@ def main():
               os.remove(combined_out_ods_path)
           else:
               print(f"PDF was not created, keeping {combined_out_ods_path}")
+
+    if args.fancyxlsx:
+        out_xlsx_path = os.path.join(out_dir, f"{base_name}_Leitblätter.xlsx")
+        write_fancy_xlsx(out_xlsx_path, xlsx_stapel, max(3, args.numTasks))
 
 
 if __name__ == "__main__":
