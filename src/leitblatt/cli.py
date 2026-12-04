@@ -38,7 +38,12 @@ def parse_args():
                              "(Matrikelnummer with --sortBy matnr, otherwise Nachname)")
     parser.add_argument("--pdf", action="store_true",
                         help="Generate PDF file with all sheets (requires LibreOffice in PATH)")
-    return parser.parse_args()
+    parser.add_argument("--noOds", action="store_true",
+                        help="Delete the generated .ods file after the PDF was created (requires --pdf)")
+    args = parser.parse_args()
+    if args.noOds and not args.pdf:
+        parser.error("--noOds requires --pdf")
+    return args
 
 def load_template():
     template_path = os.path.join(os.path.dirname(__file__), "data", "template.ods")
@@ -629,6 +634,12 @@ def main():
       generated_pdf = os.path.splitext(combined_out_ods_path)[0] + ".pdf"
       if os.path.exists(generated_pdf):
           shutil.move(generated_pdf, out_pdf_path)
+      if args.noOds:
+          # .ods nur löschen, wenn die PDF tatsächlich erzeugt wurde
+          if os.path.exists(out_pdf_path):
+              os.remove(combined_out_ods_path)
+          else:
+              print(f"PDF was not created, keeping {combined_out_ods_path}")
 
 
 if __name__ == "__main__":
