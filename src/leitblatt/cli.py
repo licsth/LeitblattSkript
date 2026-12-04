@@ -3,10 +3,14 @@ import argparse
 import os
 import math
 import shutil
+import unicodedata
 from odf import teletype
 from odf.opendocument import load
-from odf.table import Table, TableRow, TableColumn, TableCell
+from odf.element import Element
+from odf.table import Table, TableRow, TableColumn, TableCell, CoveredTableCell
 from odf.text import P
+from odf.style import (Style, MasterPage, PageLayout, PageLayoutProperties, TableColumnProperties,
+                       TableCellProperties, ParagraphProperties, TextProperties)
 import subprocess
 
 
@@ -29,6 +33,9 @@ def parse_args():
                         help="fill: fill sheets with 20 participants each, last sheet gets the rest (default); even: distribute participants evenly across sheets")
     parser.add_argument("--checkboxes", action="store_true",
                         help="Show the 'Sortiert?' and 'Überprüft?' checkboxes at the top of each sheet")
+    parser.add_argument("--sortRange", action="store_true",
+                        help="Show the first and last sort key of each sheet in large print to the right of the table "
+                             "(Matrikelnummer with --sortBy matnr, otherwise Nachname)")
     parser.add_argument("--pdf", action="store_true",
                         help="Generate PDF file with all sheets (requires LibreOffice in PATH)")
     return parser.parse_args()
@@ -189,7 +196,8 @@ def split_into_chunks(data, min_sheets, mode="fill", max_per_sheet=20):
 # ODS beschreiben
 # ----------------------------
 
-def write_to_ods(template_path, output_path, students, klausurname, num_tasks, sheet_number, checkboxes=False):
+def write_to_ods(template_path, output_path, students, klausurname, num_tasks, sheet_number, checkboxes=False,
+                 sort_range=None):
     shutil.copy(template_path, output_path)
 
     doc = load(output_path)
@@ -249,7 +257,249 @@ def write_to_ods(template_path, output_path, students, klausurname, num_tasks, s
         set_cell(cells[2], student["Vorname"])
         set_cell(cells[3], student["Matrikelnummer"])
 
+    # Erster/letzter Sortierschlüssel rechts neben dem Tabellenkörper
+    if sort_range:
+        add_sort_range(doc, sheet, rows, start_row_index, *sort_range,
+                       num_tasks=max(3, num_tasks))
+
     doc.save(output_path)
+
+
+# ----------------------------
+# Sortierbereich ("erster - letzter") neben der Tabelle
+# ----------------------------
+
+def sheet_sort_ranges(chunks, key):
+    """For every sheet the (first, last) label shown next to the table (None for sheets without participants).
+
+    Names: the shortest prefixes of the first/last Nachname that still tell neighbouring sheets apart.
+    Matrikelnummern: between two sheets the number with the most trailing zeros is chosen as boundary;
+    it is the first label of the next sheet, boundary - 1 (ending in 9s) the last label of the previous one."""
+    filled = [(chunk[0][key], chunk[-1][key]) for chunk in chunks if chunk]
+    if not filled:
+        return [None] * len(chunks)
+    numeric = key == "Matrikelnummer" and all(v.isdigit() for pair in filled for v in pair)
+
+    # Außenränder: erster/letzter Schlüssel insgesamt haben keinen Nachbarn
+    if numeric:
+        first_labels = [round_down_leading_digit(filled[0][0])]
+        last_labels = []
+    else:
+        first_labels = [filled[0][0][:1]]
+        last_labels = []
+    for (_, last), (first, _) in zip(filled, filled[1:]):
+        if numeric:
+            last_label, first_label = number_boundary(last, first)
+        else:
+            last_label, first_label = shortest_prefix(last, first), shortest_prefix(first, last)
+        last_labels.append(last_label)
+        first_labels.append(first_label)
+    last_labels.append(round_up_leading_digit(filled[-1][1]) if numeric else filled[-1][1][:1])
+
+    labels = iter(zip(first_labels, last_labels))
+    return [next(labels) if chunk else None for chunk in chunks]
+
+
+def fold_char(c):
+    """Character as compared for sorting: lower case, without umlauts/accents."""
+    c = c.lower()
+    if c == "ß":
+        return "s"
+    return unicodedata.normalize("NFD", c)[0]
+
+
+def shortest_prefix(value, neighbour):
+    """Shortest prefix of `value` that differs from `neighbour` (at least one character)."""
+    common = 0
+    while (common < min(len(value), len(neighbour))
+           and fold_char(value[common]) == fold_char(neighbour[common])):
+        common += 1
+    return value[:common + 1]
+
+
+def number_boundary(last, first):
+    """(last label, first label) for the boundary between two sheets ending with `last` and starting with `first`:
+    the boundary is the number in (last, first] with the most trailing zeros (the largest of those, i.e. `first`
+    rounded down); the previous sheet ends at boundary - 1."""
+    low, high = int(last), int(first)
+    if low >= high:
+        return last, first  # unsortiert oder doppelt: keine sinnvolle Grenze
+    step = 1
+    while (high // (step * 10)) * (step * 10) > low:
+        step *= 10
+    boundary = (high // step) * step
+    return str(boundary - 1).zfill(len(last)), str(boundary).zfill(len(first))
+
+
+def round_down_leading_digit(value):
+    """2261850 -> 2000000"""
+    return value[0] + "0" * (len(value) - 1)
+
+
+def round_up_leading_digit(value):
+    """3803547 -> 3999999"""
+    return value[0] + "9" * (len(value) - 1)
+
+
+BODY_ROWS = 20              # Teilnehmerzeilen im Template
+SORT_RANGE_FONT_SIZE = "40pt"
+SORT_RANGE_COLUMN_STYLE = "coSortRange"
+SORT_RANGE_CELL_STYLE = "ceSortRange"
+
+
+def add_sort_range(doc, sheet, rows, start_row_index, first, last, num_tasks):
+    """Put "first / - / last" in one merged cell spanning all body rows, in the column after the table."""
+    # Spalten: A-D, Aufgaben, Σ, Note, Bemerkung, schmale Trennspalte -> danach unsere Spalte
+    col = 4 + num_tasks + 4
+
+    used_width = sum(column_widths_cm(doc, sheet, col))
+    width = max(2.0, printable_width_cm(doc, sheet) - used_width - 0.2)
+    add_style(doc, Style(name=SORT_RANGE_COLUMN_STYLE, family="table-column"),
+              TableColumnProperties(columnwidth=f"{width:.3f}cm", breakbefore="auto"))
+    add_style(doc, Style(name=SORT_RANGE_CELL_STYLE, family="table-cell", parentstylename="Default"),
+              TableCellProperties(verticalalign="middle", shrinktofit="true", wrapoption="no-wrap", padding="0.3cm"),
+              ParagraphProperties(textalign="center"),
+              TextProperties(fontsize=SORT_RANGE_FONT_SIZE, fontweight="bold",
+                             fontsizeasian=SORT_RANGE_FONT_SIZE, fontweightasian="bold",
+                             fontsizecomplex=SORT_RANGE_FONT_SIZE, fontweightcomplex="bold"))
+    column_at(sheet, col).setAttribute("stylename", SORT_RANGE_COLUMN_STYLE)
+
+    cell = cell_at(rows[start_row_index], col)
+    cell.setAttribute("stylename", SORT_RANGE_CELL_STYLE)
+    cell.setAttribute("numberrowsspanned", str(BODY_ROWS))
+    cell.setAttribute("numbercolumnsspanned", "1")
+    cell.setAttribute("valuetype", "string")
+    for child in list(cell.childNodes):
+        cell.removeChild(child)
+    for line in (str(first), "-", str(last)):
+        cell.addElement(P(text=line))
+
+    # Die übrigen Zellen des Bereichs werden zu überdeckten Zellen
+    for row in rows[start_row_index + 1:start_row_index + BODY_ROWS]:
+        old = cell_at(row, col)
+        row.insertBefore(CoveredTableCell(), old)
+        row.removeChild(old)
+
+    # Druckbereich fest bis zu unserer Spalte: sonst hängt LibreOffice eine leere Seite an,
+    # sobald der große Text die Spaltenbreite (fast) erreicht
+    name = sheet.getAttribute("name")
+    last_row = start_row_index + BODY_ROWS + 1  # inkl. "Namenszeichen"-Zeile, 1-basiert
+    sheet.setAttribute("printranges", f"${name}.$A$1:.${column_letter(col)}${last_row}")
+
+
+def column_letter(index):
+    """0 -> A, 25 -> Z, 26 -> AA"""
+    letters = ""
+    index += 1
+    while index:
+        index, rest = divmod(index - 1, 26)
+        letters = chr(ord("A") + rest) + letters
+    return letters
+
+
+def add_style(doc, style, *properties):
+    for prop in properties:
+        style.addElement(prop)
+    doc.automaticstyles.addElement(style)
+
+
+def split_repeated(parent, element, index, attr):
+    """Split a repeated element (`attr` = repeat attribute) so that its `index`-th copy is a standalone element; return it."""
+    count = int(element.getAttribute(attr) or 1)
+    if count == 1:
+        return element
+
+    def copy(n):
+        new = Element(qname=element.qname)
+        for key, value in element.attributes.items():
+            new.attributes[key] = value
+        if n > 1:
+            new.setAttribute(attr, str(n))
+        else:
+            new.removeAttribute(attr)
+        return new
+
+    # Das Original wird zum Ziel; Kopien davor/danach übernehmen die restlichen Wiederholungen.
+    # (Das Original nicht entfernen: odfpy kennt neu erzeugte Elemente nicht in seinen Caches.)
+    before, after = index, count - index - 1
+    if after > 0:
+        siblings = parent.childNodes
+        position = siblings.index(element)
+        following = siblings[position + 1] if position + 1 < len(siblings) else None
+        parent.insertBefore(copy(after), following)
+    if before > 0:
+        parent.insertBefore(copy(before), element)
+    element.removeAttribute(attr)
+    return element
+
+
+def element_at(parent, kinds, index, attr):
+    pos = 0
+    for element in list(parent.childNodes):
+        if element.qname[1] not in kinds:
+            continue
+        count = int(element.getAttribute(attr) or 1)
+        if pos + count > index:
+            return split_repeated(parent, element, index - pos, attr)
+        pos += count
+    raise IndexError(f"No element at position {index}")
+
+
+def cell_at(row, index):
+    """Cell at logical column `index` of `row`, splitting repeated cells as needed."""
+    return element_at(row, ("table-cell", "covered-table-cell"), index, "numbercolumnsrepeated")
+
+
+def column_at(sheet, index):
+    """Column definition at logical column `index`, splitting repeated columns as needed."""
+    return element_at(sheet, ("table-column",), index, "numbercolumnsrepeated")
+
+
+def length_cm(value):
+    units = {"cm": 1.0, "mm": 0.1, "in": 2.54, "pt": 2.54 / 72, "pc": 2.54 / 6}
+    for unit, factor in units.items():
+        if value.endswith(unit):
+            return float(value[:-len(unit)]) * factor
+    raise ValueError(f"Unknown length: {value}")
+
+
+def style_property(doc, name, family, prop_type, attr):
+    for style in doc.automaticstyles.getElementsByType(Style):
+        if style.getAttribute("name") == name and style.getAttribute("family") == family:
+            for prop in style.getElementsByType(prop_type):
+                value = prop.getAttribute(attr)
+                if value:
+                    return value
+    return None
+
+
+def column_widths_cm(doc, sheet, count):
+    """Widths of the first `count` columns of the sheet."""
+    widths = []
+    for column in sheet.getElementsByType(TableColumn):
+        width = style_property(doc, column.getAttribute("stylename"), "table-column",
+                               TableColumnProperties, "columnwidth")
+        widths += [length_cm(width) if width else 0.0] * int(column.getAttribute("numbercolumnsrepeated") or 1)
+        if len(widths) >= count:
+            break
+    return widths[:count]
+
+
+def printable_width_cm(doc, sheet):
+    """Page width minus left/right margins of the sheet's page style."""
+    master_name = None
+    for style in doc.automaticstyles.getElementsByType(Style):
+        if style.getAttribute("name") == sheet.getAttribute("stylename"):
+            master_name = style.getAttribute("masterpagename")
+    layout_name = next((m.getAttribute("pagelayoutname") for m in doc.masterstyles.getElementsByType(MasterPage)
+                        if m.getAttribute("name") == master_name), None)
+    for layout in doc.automaticstyles.getElementsByType(PageLayout):
+        if layout.getAttribute("name") == layout_name:
+            props = layout.getElementsByType(PageLayoutProperties)[0]
+            return (length_cm(props.getAttribute("pagewidth"))
+                    - length_cm(props.getAttribute("marginleft"))
+                    - length_cm(props.getAttribute("marginright")))
+    raise ValueError("Could not determine the page width of the template")
 
 
 CHECKBOX_CHAR = "□"
@@ -342,10 +592,13 @@ def main():
     if args.examName is not None:
         klausurname = args.examName.strip()
     chunks = split_into_chunks(data, args.minSheets, args.split)
+    sort_ranges = [None] * len(chunks)
+    if args.sortRange:
+        sort_ranges = sheet_sort_ranges(chunks, "Matrikelnummer" if sort_by == "matnr" else "Name")
 
     out_ods_paths = []
 
-    for i, chunk in enumerate(chunks, start=1):
+    for i, (chunk, sort_range) in enumerate(zip(chunks, sort_ranges), start=1):
         out_ods_path = os.path.join(out_dir, f"{base_name}_sheet_{i + math.ceil(args.offset/20)}.ods")
         out_ods_paths.append(out_ods_path)
         write_to_ods(
@@ -356,6 +609,7 @@ def main():
             args.numTasks,
             i+math.ceil(args.offset/20),
             args.checkboxes,
+            sort_range,
         )
         
     combined_out_ods_path = os.path.join(out_dir, f"{base_name}_Leitblätter.ods")
