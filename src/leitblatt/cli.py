@@ -34,8 +34,6 @@ def parse_args():
     parser.add_argument("--sortBy", choices=["name", "matnr"],
                         help="Sort participants by name or by Matrikelnummer; "
                              "across all files, or within each file with --files separate")
-    parser.add_argument("--examName",
-                        help="Exam name for the sheet title (overrides the name from the input file(s))")
     parser.add_argument("--split", choices=["fill", "even"], default="fill",
                         help="fill: fill sheets with 20 participants each, last sheet gets the rest (default); even: distribute participants evenly across sheets")
     parser.add_argument("--checkboxes", action=argparse.BooleanOptionalAction, default=True,
@@ -103,8 +101,9 @@ def read_ods_rows(filename):
 def read_file(filename):
     """Read one participant file into (rows as dicts, exam name).
 
-    The exam name is None for .ods files, which have no metadata row."""
-    klausurname = None
+    The exam name comes from the metadata row of .csv/.txt files; if there is none (.ods files)
+    or it is empty, the file name without extension is used."""
+    klausurname = ""
     if filename.lower().endswith(".ods"):
         # ODS: erste Zeile = Header, keine Meta-Zeile (kein Klausurname)
         table = read_ods_rows(filename)
@@ -125,20 +124,21 @@ def read_file(filename):
             continue  # Leerzeilen überspringen
         values = values + [""] * (len(header) - len(values))
         rows.append(dict(zip(header, values)))
+    if not klausurname:
+        klausurname = os.path.splitext(os.path.basename(filename))[0]
     return rows, klausurname
 
 
 def read_groups(filenames, combine=True):
     """Read all files into a list of (rows, exam name) groups, each of which gets its own set of sheets.
 
-    combine=True: one group with the participants of all files (exam name of the last .csv/.txt file);
-    combine=False: one group per file."""
+    combine=True: one group with the participants of all files and the exam name of the first file;
+    combine=False: one group per file, with that file's exam name."""
     per_file = [read_file(filename) for filename in filenames]
     if not combine:
-        return [(rows, klausurname or "") for rows, klausurname in per_file]
+        return per_file
     all_rows = [row for rows, _ in per_file for row in rows]
-    names = [klausurname for _, klausurname in per_file if klausurname is not None]
-    return [(all_rows, names[-1] if names else "")]
+    return [(all_rows, per_file[0][1])]
 
 
 def prepare_data(rows, sort_by=None, offset=0, number_offset=0):
@@ -632,8 +632,6 @@ def main():
     sheet_number = math.ceil(args.offset / 20)
 
     for rows, klausurname in groups:
-        if args.examName is not None:
-            klausurname = args.examName.strip()
         data = prepare_data(rows, sort_by, offset=student_offset, number_offset=args.offset)
         chunks = split_into_chunks(data, args.minSheets, args.split)
         sort_ranges = [None] * len(chunks)
